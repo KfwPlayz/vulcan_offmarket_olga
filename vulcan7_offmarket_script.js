@@ -346,13 +346,49 @@ const selectFolderInPage = (targetFolderName) => {
   const titleOf = (el) => normalize(el.getAttribute("title") || el.textContent || "");
   const target = normalize(targetFolderName);
 
+  // Current Vulcan7 layout: each folder is a <button role="menuitem"> in the Move menu
+  const menuButtons = Array.from(document.querySelectorAll('[role="menuitem"]'))
+    .filter((el) => el.getClientRects().length > 0 && normalize(el.textContent) === target);
+  if (menuButtons.length) {
+    menuButtons[0].scrollIntoView({ block: "center" });
+    menuButtons[0].click();
+    return { status: "clicked", matches: menuButtons.length, visible: menuButtons.length };
+  }
+
   let items = Array.from(document.querySelectorAll("li.move-contacts-folder[title]"));
   if (!items.length) {
     items = Array.from(document.querySelectorAll("#cm_move_dropdown li, .dropdown-menu li"));
   }
 
   const matches = items.filter((el) => titleOf(el) === target);
-  if (matches.length === 0) return { status: "missing" };
+  if (matches.length === 0) {
+    // Fallback for a changed menu layout: look for any showing element, inside a dropdown or a
+    // floating panel, whose text is exactly the folder name. The folder list in the left sidebar
+    // is skipped because it is not floating and would only open the folder.
+    const showing = (el) => el.getClientRects().length > 0;
+    const floating = (el) => {
+      for (let p = el; p && p !== document.body; p = p.parentElement) {
+        const pos = getComputedStyle(p).position;
+        if (pos === "absolute" || pos === "fixed") return true;
+      }
+      return false;
+    };
+    const inMenu = (el) =>
+      !!el.closest('#cm_move_dropdown, .dropdown-menu, [role="menu"], [class*="dropdown"], [class*="menu"], [class*="popover"]') ||
+      floating(el);
+    const ownText = (el) =>
+      normalize(Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => n.textContent).join(" "));
+    const cands = Array.from(document.querySelectorAll("a, li, button, div, span, p, label"))
+      .filter((el) => showing(el) && inMenu(el) && (normalize(el.textContent) === target || ownText(el) === target));
+    const deepest = cands.filter((el) => !cands.some((o) => o !== el && el.contains(o)));
+    if (!deepest.length) return { status: "missing" };
+    // If something else with the same name is showing (such as the sidebar), the menu is the one furthest right
+    deepest.sort((x, y) => y.getBoundingClientRect().left - x.getBoundingClientRect().left);
+    const hit = deepest[0];
+    hit.scrollIntoView({ block: "center" });
+    hit.click();
+    return { status: "clicked", matches: deepest.length, visible: deepest.length, fallback: true };
+  }
 
   // The Move menu was just opened, so its entries are the visible ones
   const visible = matches.filter((el) => el.getClientRects().length > 0);
@@ -843,6 +879,11 @@ const selectFolderInPage = (targetFolderName) => {
 
     console.log("✅ Selected all contacts via master checkbox.");
 
+    // Remember exactly which contacts are on the page, so the move can be checked afterwards
+    const idsBeforeMove = await page.$$eval("tr[data-itemid]", (rows) =>
+      rows.map((r) => r.getAttribute("data-itemid")).filter(Boolean)
+    );
+
     // Open move menu
     await page.waitForSelector("#cm_move_button", { visible: true, timeout: 120000 });
     await page.click("#cm_move_button");
@@ -850,7 +891,8 @@ const selectFolderInPage = (targetFolderName) => {
 
     // Wait for dropdown items
     await page.waitForFunction(() => {
-      return document.querySelectorAll("li.move-contacts-folder[title]").length > 0 ||
+      return document.querySelectorAll('[role="menuitem"]').length > 0 ||
+             document.querySelectorAll("li.move-contacts-folder[title]").length > 0 ||
              document.querySelectorAll("#cm_move_dropdown li, .dropdown-menu li").length > 0;
     }, { timeout: 10000 });
 
@@ -858,62 +900,83 @@ const selectFolderInPage = (targetFolderName) => {
     const picked = await page.evaluate(selectFolderInPage, folderName);
 
     if (picked.status === "missing") {
-      const available = await page.evaluate(() =>
-        Array.from(document.querySelectorAll("li.move-contacts-folder[title]")).map((li) => li.getAttribute("title"))
-      );
-      console.log("Folders offered in the move menu:", JSON.stringify(available));
+      const diag = await page.evaluate(() => {
+        const btn = document.querySelector("#cm_move_button");
+        const wrap = btn?.closest(".btn-group, .dropdown, div") || btn?.parentElement;
+        return {
+          titledItems: Array.from(document.querySelectorAll("li.move-contacts-folder[title]")).map((li) => li.getAttribute("title")),
+          menuTexts: Array.from(document.querySelectorAll('#cm_move_dropdown li, .dropdown-menu li, [role="menu"] *'))
+            .filter((el) => el.getClientRects().length > 0 && el.children.length === 0)
+            .map((el) => (el.textContent || "").replace(/\s+/g, " ").trim())
+            .filter(Boolean).slice(0, 60),
+          menuHtml: (wrap?.outerHTML || "").slice(0, 1500)
+        };
+      });
+      console.log("Folders with a title attribute:", JSON.stringify(diag.titledItems));
+      console.log("Visible menu entries:", JSON.stringify(diag.menuTexts));
+      console.log("Move menu HTML:", diag.menuHtml);
       throw new Error(`Could not find move folder: ${folderName}`);
     }
 
     console.log(
       `✅ Clicked folder "${folderName}" in move menu ` +
-      `(${picked.matches} matching entr${picked.matches === 1 ? "y" : "ies"}, ${picked.visible} visible).`
+      `(${picked.matches} matching entr${picked.matches === 1 ? "y" : "ies"}, ${picked.visible} visible${picked.fallback ? ", found by text" : ""}).`
     );
     if (picked.visible > 1) {
       console.warn("⚠️ More than one visible entry has this name and the first was clicked. If contacts land in the wrong folder, give the folders unique names.");
     }
     await sleep(1500);
 
-    // Confirm modal if it appears
+    // Confirm dialog. Vulcan7 asks "Are you sure you want to move N contacts to ...?" with Cancel and Okay.
+    let dialogSeen = false;
     try {
-      await page.waitForSelector("#bulk_actions_modal", { visible: true, timeout: 5000 });
-
-      const confirmed = await page.evaluate(() => {
-        const modal = document.querySelector("#bulk_actions_modal");
-        if (!modal) return false;
-
-        const buttons = Array.from(modal.querySelectorAll("button"));
-        const btn = buttons.find((b) =>
-          /okay|ok|move|confirm/i.test((b.textContent || "").trim())
-        );
-
-        if (btn) {
-          btn.click();
-          return true;
-        }
-
-        const primary = modal.querySelector("button.btn.btn-primary");
-        if (primary) {
-          primary.click();
-          return true;
-        }
-
-        return false;
+      await page.waitForFunction(
+        () => /are you sure you want to move/i.test(document.body.innerText || ""),
+        { timeout: 10000 }
+      );
+      dialogSeen = true;
+      const clicked = await page.evaluate(() => {
+        const showing = (el) => el.getClientRects().length > 0;
+        const btn = Array.from(document.querySelectorAll('button, [role="button"]'))
+          .filter(showing)
+          .find((b) => /^(okay|ok|yes|confirm)$/i.test((b.textContent || "").replace(/\s+/g, " ").trim()));
+        if (!btn) return null;
+        btn.click();
+        return (btn.textContent || "").trim();
       });
-
-      if (confirmed) {
-        console.log("🟢 Confirmed move modal.");
-        await sleep(3000);
+      if (clicked) {
+        console.log(`🟢 Confirmed move dialog (clicked "${clicked}").`);
       } else {
-        console.warn("⚠️ Move modal appeared, but confirm button was not found.");
+        throw new Error("The move confirmation dialog appeared, but its Okay button was not found.");
       }
-    } catch {
-      console.log("ℹ️ No confirmation modal appeared.");
+    } catch (e) {
+      if (dialogSeen) throw e;
+      console.log("ℹ️ No move confirmation dialog appeared, checking the result directly.");
     }
 
     // Give Vulcan7 time to process
     await sleep(4000);
-    console.log(`✅ Move attempt finished for folder "${folderName}"`);
+
+    // Check the move really happened: the contacts that were selected should be gone from this list
+    let stillThere = idsBeforeMove;
+    for (let check = 1; check <= 3 && stillThere.length > 0; check++) {
+      await gotoWithRetry(page, CONTACTS_URL);
+      await page.waitForFunction(
+        () => document.querySelector("tr[data-itemid]") || /\b0 of 0\b|no contacts/i.test(document.body.innerText || ""),
+        { timeout: 30000 }
+      ).catch(() => {});
+      await sleep(2000);
+      const nowIds = new Set(await page.$$eval("tr[data-itemid]", (rows) => rows.map((r) => r.getAttribute("data-itemid"))));
+      stillThere = idsBeforeMove.filter((id) => nowIds.has(id));
+      if (stillThere.length > 0 && check < 3) {
+        console.log(`ℹ️ ${stillThere.length} of ${idsBeforeMove.length} contacts still show in the list, checking again in 8 seconds (${check}/3).`);
+        await sleep(8000);
+      }
+    }
+    if (stillThere.length > 0) {
+      throw new Error(`The move to "${folderName}" did not take effect: ${stillThere.length} of ${idsBeforeMove.length} contacts are still in the list.`);
+    }
+    console.log(`✅ Moved ${idsBeforeMove.length} contact(s) to "${folderName}" (checked: none remain in the list).`);
   } catch (err) {
     console.error("❌ Script Error:", err);
     try {

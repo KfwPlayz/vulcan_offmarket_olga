@@ -789,23 +789,17 @@ const selectFolderInPage = (targetFolderName) => {
       return;
     }
 
-    // ---------- Check / create the destination folder ----------
-    await gotoWithRetry(page, CONTACTS_URL);
-    await page.waitForSelector("div.contacts-folder-nav-name", { timeout: 120000 });
-
-    const normalizedName = folderName.replace(/\s+/g, "-");
-    const folderExists = await page.evaluate((dataFolderName) => {
-      const folders = [...document.querySelectorAll("div.contacts-folder-nav-name")];
-      return folders.some((f) => f.getAttribute("data-folder-name") === dataFolderName);
-    }, normalizedName);
-
-    if (!folderExists) {
-      console.log(`📁 Creating folder "${folderName}"`);
+    // ---------- Weekly destination folder ----------
+    // Whether the folder exists is decided by the Move menu itself (see the move step below): if
+    // the folder is not listed there, createFolder() runs once and the move is tried again. That
+    // does not depend on how the sidebar folder list is built.
+    const createFolder = async () => {
+      console.log(`📁 Creating folder "${folderName}" (parent "${FOLDER_PARENT}")`);
       await gotoWithRetry(page, FOLDER_URL);
       try {
-        await page.waitForSelector("#new_folder_button", { timeout: 120000 });
+        await page.waitForSelector("#new_folder_button", { timeout: 30000 });
         await page.click("#new_folder_button");
-        await page.waitForSelector("#name", { timeout: 120000 });
+        await page.waitForSelector("#name", { timeout: 30000 });
         await page.type("#name", folderName);
         try { await page.select("#placement", "INSIDE"); } catch {}
         try {
@@ -819,15 +813,24 @@ const selectFolderInPage = (targetFolderName) => {
         } catch {}
         try { await page.select("#layout", FOLDER_LAYOUT); } catch {}
         try { await page.click("button[type='submit']"); } catch {}
-        await sleep(3000);
+        await sleep(4000);
+        console.log(`ℹ️ Folder form submitted for "${folderName}".`);
       } catch (err) {
         console.warn(`⚠️ Folder creation flow might have changed: ${err.message}`);
+        const diag = await page.evaluate(() => ({
+          url: location.href,
+          text: (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 600),
+          buttons: Array.from(document.querySelectorAll('button, a.btn, [role="button"]'))
+            .filter((e) => e.getClientRects().length > 0)
+            .map((e) => (e.textContent || "").replace(/\s+/g, " ").trim())
+            .filter(Boolean).slice(0, 30)
+        })).catch(() => null);
+        console.log("Folder page diagnostics:", JSON.stringify(diag));
       }
-    } else {
-      console.log(`✅ Folder "${folderName}" already exists, skipping creation.`);
-    }
+    };
 
     // ---------- Move contacts ----------
+    for (let moveTry = 1; moveTry <= 2; moveTry++) {
     await gotoWithRetry(page, CONTACTS_URL);
     await page.waitForSelector("tr[data-itemid]", { timeout: 120000 });
     await page.waitForSelector("#master_checkbox", { timeout: 120000 }); // no visible:true, it can read as hidden with images/fonts blocked
@@ -900,6 +903,11 @@ const selectFolderInPage = (targetFolderName) => {
     const picked = await page.evaluate(selectFolderInPage, folderName);
 
     if (picked.status === "missing") {
+      if (moveTry === 1) {
+        console.log(`ℹ️ "${folderName}" is not in the Move menu yet.`);
+        await createFolder();
+        continue;
+      }
       const diag = await page.evaluate(() => {
         const btn = document.querySelector("#cm_move_button");
         const wrap = btn?.closest(".btn-group, .dropdown, div") || btn?.parentElement;
@@ -977,6 +985,8 @@ const selectFolderInPage = (targetFolderName) => {
       throw new Error(`The move to "${folderName}" did not take effect: ${stillThere.length} of ${idsBeforeMove.length} contacts are still in the list.`);
     }
     console.log(`✅ Moved ${idsBeforeMove.length} contact(s) to "${folderName}" (checked: none remain in the list).`);
+    break;
+    }
   } catch (err) {
     console.error("❌ Script Error:", err);
     try {
